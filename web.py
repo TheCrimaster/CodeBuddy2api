@@ -21,6 +21,8 @@ logging.basicConfig(
     level=getattr(logging, get_log_level().upper()),
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+# httpx 每次请求都会打一条 INFO 日志，降低到 WARNING 以减少日志噪音
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
