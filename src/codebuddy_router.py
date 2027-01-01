@@ -334,18 +334,25 @@ class SSEConnectionManager:
         self.retry_delay = retry_delay
     
     async def stream_with_retry(self, stream_func, *args, **kwargs):
-        """带重连的流式处理"""
+        """带重连的流式处理：仅在尚未向客户端产出任何内容前重试，已产出内容后断流绝不重发请求"""
         for attempt in range(self.max_retries + 1):
+            emitted = False
             try:
                 async for chunk in stream_func(*args, **kwargs):
+                    emitted = True
                     yield chunk
                 break  # 成功完成，退出重试循环
-            except (httpx.TimeoutException, httpx.NetworkError) as e:
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+                if emitted:
+                    # 已向客户端发出部分回复后断流：重发模型请求会拼接重复文本或损坏工具参数
+                    logger.error(f"流式响应中途断连（已产出内容，不再重发请求）: {e}")
+                    yield format_sse_error("Upstream stream interrupted after partial response", "stream_interrupted")
+                    return
                 if attempt < self.max_retries:
                     wait_time = self.retry_delay * (2 ** attempt)  # 指数退避: 1s, 2s, 4s
-                    logger.warning(f"连接失败，{wait_time}秒后重试 (第{attempt + 1}次): {e}")
-                    yield format_sse_error(f"Connection lost, retrying in {wait_time}s... (attempt {attempt + 1})", "connection_retry")
-                    await asyncio.sleep(wait_time)
+                    logger.warning(f"首个输出前连接失败，{wait_time}秒后静默重试 (第{attempt + 1}次): {e}")
+                    if wait_time > 0:
+                        await asyncio.sleep(wait_time)
                     continue
                 else:
                     logger.error(f"重连失败，已达到最大重试次数: {e}")
@@ -526,6 +533,7 @@ class CodeBuddyStreamService:
                     return
                 
                 buffer = ""
+                saw_done = False
                 tool_call_index_map = {}  # 用于跟踪工具调用ID到index的映射
                 
                 
@@ -545,6 +553,7 @@ class CodeBuddyStreamService:
                         
                         # 检查是否结束（必须是精确的 data: [DONE] 事件，而非正文里含 [DONE] 子串）
                         if _is_sse_done_line(line):
+                            saw_done = True
                             # 标准SSE事件分隔：每个事件以空行结束
                             yield "data: [DONE]\n\n"
                             return
@@ -576,9 +585,13 @@ class CodeBuddyStreamService:
                         converted_line = f"data: {json.dumps(converted_chunk, ensure_ascii=False)}"
                         yield converted_line + '\n\n'
                     elif _is_sse_done_line(buffer):
+                        saw_done = True
                         yield "data: [DONE]\n\n"
                     elif not buffer.lstrip().startswith('data:'):
                         yield buffer.rstrip('\r') + '\n\n'
+
+            if not saw_done:
+                raise httpx.RemoteProtocolError("Upstream SSE stream ended before [DONE]")
         
         async def stream_with_retry():
             async for chunk in self.connection_manager.stream_with_retry(stream_core):
