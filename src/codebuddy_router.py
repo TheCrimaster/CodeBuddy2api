@@ -242,15 +242,30 @@ class OpenAICompatibilityConverter:
         
         return OpenAICompatibilityConverter.normalize_openai_chunk(converted_chunk)
 
+def _is_sse_done_line(line: str) -> bool:
+    """仅当 SSE 事件负载恰为 [DONE] 哨兵时返回 True（避免正文含 [DONE] 被误判）。"""
+    s = line.strip()
+    if not s.startswith("data:"):
+        return False
+    payload = s[5:]
+    if payload.startswith(" "):
+        payload = payload[1:]
+    return payload.strip() == "[DONE]"
+
+
 def parse_sse_line(line: str) -> Optional[Dict[str, Any]]:
-    """解析单行SSE数据"""
-    if not line.startswith('data: '):
+    """解析单行SSE数据（兼容 SSE 规范允许的 data: 后无空格形式）"""
+    s = line.rstrip("\r")
+    if not s.startswith("data:"):
         return None
-    
-    data = line[6:].strip()
+
+    data = s[5:]
+    if data.startswith(" "):
+        data = data[1:]
+    data = data.strip()
     if not data or data == '[DONE]':
         return None
-    
+
     try:
         return json.loads(data)
     except json.JSONDecodeError:
@@ -528,12 +543,12 @@ class CodeBuddyStreamService:
                         if not line.strip() or line.startswith(':'):
                             continue
                         
-                        # 检查是否结束
-                        if '[DONE]' in line:
+                        # 检查是否结束（必须是精确的 data: [DONE] 事件，而非正文里含 [DONE] 子串）
+                        if _is_sse_done_line(line):
                             # 标准SSE事件分隔：每个事件以空行结束
-                            yield line + '\n\n'
+                            yield "data: [DONE]\n\n"
                             return
-                        
+
                         # 解析SSE数据
                         chunk_data = parse_sse_line(line)
                         if chunk_data:
@@ -541,25 +556,29 @@ class CodeBuddyStreamService:
                             converted_chunk = OpenAICompatibilityConverter.convert_sse_chunk_to_openai_format(
                                 chunk_data, tool_call_index_map
                             )
-                            
+
                             # 重新格式化为SSE格式并发送
                             converted_line = f"data: {json.dumps(converted_chunk, ensure_ascii=False)}"
                             yield converted_line + '\n\n'
+                        elif not line.lstrip().startswith('data:'):
+                            # 仅透传非 data 行（如 event: 字段）；解析失败的 data 行不透传，避免污染下游 JSON 解析
+                            yield line.rstrip('\r') + '\n\n'
                         else:
-                            # 非数据行直接转发
-                            yield line + '\n\n'
-                
+                            logger.warning("丢弃无法解析的 SSE data 行，避免向客户端发送非合法 JSON")
+
                 # 处理缓冲区中剩余的数据
                 if buffer.strip():
-                    chunk_data = parse_sse_line(buffer.strip())
+                    chunk_data = parse_sse_line(buffer)
                     if chunk_data:
                         converted_chunk = OpenAICompatibilityConverter.convert_sse_chunk_to_openai_format(
                             chunk_data, tool_call_index_map
                         )
                         converted_line = f"data: {json.dumps(converted_chunk, ensure_ascii=False)}"
                         yield converted_line + '\n\n'
-                    else:
-                        yield buffer + '\n\n'
+                    elif _is_sse_done_line(buffer):
+                        yield "data: [DONE]\n\n"
+                    elif not buffer.lstrip().startswith('data:'):
+                        yield buffer.rstrip('\r') + '\n\n'
         
         async def stream_with_retry():
             async for chunk in self.connection_manager.stream_with_retry(stream_core):
