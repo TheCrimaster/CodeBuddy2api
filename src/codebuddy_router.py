@@ -3,6 +3,7 @@ CodeBuddy API Router - 兼容CodeBuddy官方API格式
 重构版本 - 优化了代码结构、错误处理和资源管理
 """
 import json
+import copy
 import time
 import uuid
 import logging
@@ -627,6 +628,10 @@ class RequestProcessor:
         
         # 处理消息长度要求：CodeBuddy要求至少2条消息
         messages = payload.get("messages", [])
+        if messages:
+            # 深拷贝后再替换关键词，避免原地修改调用方传入的 messages（重试/复用时被重复改写）
+            payload["messages"] = copy.deepcopy(messages)
+            messages = payload["messages"]
         if len(messages) == 1 and messages[0].get("role") == "user":
             system_msg = {"role": "system", "content": "You are a helpful assistant."}
             payload["messages"] = [system_msg] + messages
@@ -655,8 +660,8 @@ class RequestProcessor:
         for i, msg in enumerate(messages):
             if not isinstance(msg, dict):
                 raise HTTPException(status_code=400, detail=f"Message {i} must be an object")
-            if "role" not in msg or "content" not in msg:
-                raise HTTPException(status_code=400, detail=f"Message {i} must have 'role' and 'content' fields")
+            if "role" not in msg or ("content" not in msg and not (msg.get("role") == "assistant" and msg.get("tool_calls"))):
+                raise HTTPException(status_code=400, detail=f"Message {i} must have 'role' and 'content' fields (assistant tool-call messages may omit 'content')")
 
 class CredentialManager:
     """认证信息管理器 - 支持 API Key 和 Token 两种模式"""
